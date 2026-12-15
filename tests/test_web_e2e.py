@@ -937,6 +937,50 @@ def test_web_e2e_a_failed_turn_is_tried_again_with_the_same_message(tmp_path, is
     assert json.dumps(bodies[1]["input"]).count("count the files") == 1
 
 
+def test_web_e2e_try_again_keeps_completed_turns_before_an_api_error(tmp_path, isolated_home, chrome_page):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from fakes import send_json, send_sse, stream_events
+    bodies = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            bodies.append(body)
+            if len(bodies) == 2:
+                send_json(self, 402, {"error": {"message": "Insufficient Balance",
+                                                "code": "insufficient_balance_error"}})
+                return
+            output = [call("bash", 1, command="echo kept > kept.txt && echo kept")] if len(bodies) == 1 else [say("Recovered")]
+            send_sse(self, stream_events({"id": "r", "status": "completed", "model": "fake", "output": output,
+                                          "usage": {"input_tokens": 1, "output_tokens": 1}}))
+
+    fake = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=fake.serve_forever, daemon=True).start()
+
+    class Srv:
+        url = f"http://127.0.0.1:{fake.server_address[1]}"
+    httpd = _serve_page(tmp_path, Srv, chrome_page)
+    try:
+        _type(chrome_page, "count the files")
+        _press(chrome_page, "Enter", 13)
+        chrome_page.wait_for("Boolean(document.querySelector('.receipt.err .again'))", timeout=20)
+        chrome_page.eval("document.querySelector('.receipt.err .again').click()")
+        chrome_page.wait_for("document.body.innerText.includes('Recovered')", timeout=20)
+        assert chrome_page.eval("document.querySelectorAll('.you').length") == 1
+        assert not chrome_page.eval("Boolean(document.querySelector('.again'))")
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        fake.shutdown()
+        fake.server_close()
+    assert len(bodies) == 3
+    retried = json.dumps(bodies[2]["input"])
+    assert retried.count("count the files") == 1 and "kept" in retried
+
+
 def test_web_e2e_find_in_the_conversation_opens_folded_work_and_the_sidebar_searches_conversations(
         tmp_path, isolated_home, chrome_page):
     srv = FakeResponses([[call("bash", 1, command="echo needle-in-output")], [say("All done, nothing else.")]])

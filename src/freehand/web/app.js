@@ -2002,9 +2002,8 @@ function showEvent(ev) {
         if (ev.status === "error" && view.asked) {      // as ChatGPT has it: the same message once more
           const again = el("button", "link again", "Try again");
           again.type = "button";
-          again.title = "Rewind the conversation to before your last message and send it again";
-          const { n, text: asked } = view.asked;
-          again.addEventListener("click", () => tryAgain(n, asked));
+          again.title = "Run the failed model call again from the conversation as it is";
+          again.addEventListener("click", () => tryAgain());
           receipt.append(again);
         }
       }
@@ -5484,33 +5483,20 @@ function putBack(id) {
   };
 }
 
-// "Try again": the conversation back to before the person's message *n*, and *text* sent in its place with the
-// message's images. Not sent, the words and images go to the input.
-const tryAgain = guard(async (n, text) => {
+// "Try again": run the failed model call again from the conversation as it is. Everything completed since the last
+// message stays in the transcript, so a long autonomous run is not lost to an API error.
+const tryAgain = guard(async () => {
   if (view.state && atWork(view.state)) { toast("this waits until the model is done"); return; }
   const id = view.session, load = sessionLoad;
   const current = () => view.session === id && sessionLoad === load;
-  const done = await api(at("rewind"), { n, what: "conversation" });
+  const before = view.state;
+  await api(at("retry"), {});
   if (!current()) return;
-  drawHistory(done.history);
-  setState(done.state);
-  const pictures = done.pictures || [];
-  view.sentPics = pictures.length ? pictures.map((name) => authURL(`/api/sessions/${view.session}/images/${name}`)) : null;
-  const sentState = view.state;
-  try {
-    await api(at("message"), { text, pictures });
-  } catch (err) {
-    if (!current()) return;
-    view.sentPics = null;
-    restoreUserMessage(text);                        // rewound but not sent: keep its files out of the editable text
-    await attachStored(pictures);
-    throw err;
-  }
-  if (!current()) return;
+  log.querySelectorAll(".again").forEach((b) => b.remove());
   view.turnStart = Date.now();
-  if (view.state === sentState) setState({ ...view.state, busy: true, stopping: false });
+  if (view.state === before) setState({ ...view.state, busy: true, stopping: false });
   input.focus();
-});
+}, true);
 
 const branch = guard(async (n) => {
   if (view.state && view.state.busy) { toast("this waits until the model is done"); return; }

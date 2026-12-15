@@ -1675,6 +1675,16 @@ class Agent:
         """Interactive: add the person's message (and any images) and run one turn. Returns (status, summary or reply
         text). A turn the person stops is tidied here (*on_cancel*, by default interrupted()) before Cancelled or
         KeyboardInterrupt goes on to the caller."""
+        return self._interactive_turn(text, images, clear_cancel, on_cancel)
+
+    def resume(self, clear_cancel: bool = True,
+               on_cancel: Callable[[], None] | None = None) -> tuple[str, str]:
+        """Interactive: run one turn from the transcript as it is, without adding a message. Retries a failed model
+        call while keeping the conversation and the completed turns after the last message."""
+        return self._interactive_turn(None, None, clear_cancel, on_cancel)
+
+    def _interactive_turn(self, text: str | None, images: list[dict[str, Any]] | None, clear_cancel: bool,
+                          on_cancel: Callable[[], None] | None) -> tuple[str, str]:
         with self._session_lock():
             try:
                 self.sync()                 # first, so that a stop before the turn began tidies the session as it is
@@ -1683,8 +1693,9 @@ class Agent:
                 self._check_cancel()
                 self.load_transcript_if_edited(when="between turns")    # e.g. edited by the person with /context
                 self.flush_notes()
-                self.items.append(self.provider.user([{"type": "input_text", "text": text}, *(images or [])]))
-                self.journal("user", text=text, images=len(images or []))
+                if text is not None:
+                    self.items.append(self.provider.user([{"type": "input_text", "text": text}, *(images or [])]))
+                    self.journal("user", text=text, images=len(images or []))
                 self.meta["status"] = "running"
                 self.save_transcript()
                 status, summary = self.run_turn(interactive=True)
