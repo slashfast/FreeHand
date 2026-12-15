@@ -1729,3 +1729,44 @@ def test_opening_before_the_assistant_record_is_written_keeps_the_stream(project
     saved = project.request(path)[1]
     assert not saved["said"]
     assert [e["text"] for e in saved["history"] if e["type"] == "assistant"] == [answer]
+
+def test_retry_after_a_failed_call_keeps_completed_turns_and_the_message(project, monkeypatch):
+    from freehand.runtime.agent import ModelError
+
+    srv = FakeResponses([[call("bash", 1, command="echo kept > kept.txt && cat kept.txt")], [say("Recovered.")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        session.set_trust(project.hub.cwd, True)
+        sid, seen = project.request("/api/sessions", {})[1]["id"], []
+        at = f"/api/sessions/{sid}"
+        project.events(sid, seen)
+        c = project.hub.controller(sid)
+        real = c.agent.call_model
+        calls = []
+
+        def flaky():
+            calls.append(1)
+            if len(calls) == 2:
+                raise ModelError(402, '{"error":{"message":"Insufficient Balance","code":"insufficient_balance_error"}}')
+            return real()
+
+        monkeypatch.setattr(c.agent, "call_model", flaky)
+        assert project.request(at + "/message", {"text": "do the work"}) == (200, {"result": "started"})
+        wait_until(lambda: any(e["type"] == "idle" for e in seen), what="the failed turn to end")
+        failed = [e for e in project.request(at)[1]["history"] if e["type"] == "turn_end"]
+        assert failed[-1]["status"] == "error"
+        assert sum(1 for item in c.agent.items if item.get("role") == "user") == 1
+        assert "kept" in json.dumps(c.agent.items)
+        assert len(c.messages()) == 1
+
+        assert project.request(at + "/retry", {}) == (200, {"result": "started"})
+        wait_until(lambda: sum(e["type"] == "idle" for e in seen) >= 2, what="the retried turn to end")
+        assert [e["status"] for e in seen if e["type"] == "turn_end"] == ["error", "replied"]
+        assert len(srv.requests) == 2
+        retried = json.dumps(srv.requests[1]["input"])
+        assert retried.count("do the work") == 1 and "kept" in retried
+        assert sum(1 for item in c.agent.items if item.get("role") == "user") == 1
+        assert len(c.messages()) == 1
+        assert "Recovered." in json.dumps(c.agent.items)
+    finally:
+        srv.close()

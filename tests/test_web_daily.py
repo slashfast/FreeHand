@@ -301,13 +301,11 @@ def test_terminal_failure_offers_retry_without_losing_the_draft(daily):
 
 @pytest.mark.parametrize("action", ["send", "retry"])
 def test_late_send_acknowledgement_cannot_restore_an_already_finished_spinner(daily, action):
-    hold_requests(daily, "path.endsWith('/message')")
+    hold_requests(daily, "path.endsWith('/message') || path.endsWith('/retry')")
     if action == "send":
         key(daily, "Enter")
     else:
-        daily.eval("window.withHeldMessages = api; api = (path, body) => path.endsWith('/rewind') "
-                   "? Promise.resolve({history:[],state:{...view.state},pictures:[]}) : withHeldMessages(path, body); "
-                   "void tryAgain(0, 'Try again')")
+        daily.eval("void tryAgain()")
     daily.wait_for("held.length === 1")
     daily.eval("show({type:'user',text:'Try again',n:0}); "
                "show({type:'idle', state:{...view.state, busy:false, stopping:false}}); "

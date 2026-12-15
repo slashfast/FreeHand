@@ -727,6 +727,30 @@ class Controller:
         self.worker.start()
         return "started"
 
+    def retry_turn(self) -> str:
+        """Run the model again from the transcript as it is, without rewinding or adding a message. Returns
+        "started". Raises ControlError when the session is busy or there is nothing to continue."""
+        with self.lock:
+            if self.busy:
+                raise ControlError("The model is already working on this session.")
+            if self.locked_elsewhere():
+                self.elsewhere = True
+                raise ControlError("The model is working on this session in another Freehand window or terminal. "
+                                   "Try again once that turn is done.")
+            problem = session.credentials_problem(self.agent.cfg)
+            if problem:
+                raise ControlError(problem)
+            if not self.agent.items:
+                raise ControlError("There is nothing to retry.")
+            self.invalidate_suggestion()
+            self.agent.reset_cancel()
+            self.stopping = False
+            self.busy = True
+            self.asked_at = time.time()
+        self.worker = threading.Thread(target=self.work, args=(None, []), name="freehand-turn", daemon=True)
+        self.worker.start()
+        return "started"
+
     def forget_waiting(self, text: str, mode: str, latest: bool = False) -> dict[str, Any] | None:
         """Delivery and withdrawal must not consume an identical message queued in the other mode."""
         indices = range(len(self.waiting) - 1, -1, -1) if latest else range(len(self.waiting))
@@ -781,11 +805,13 @@ class Controller:
         """How many messages the person sent as turns, without rebuilding the timeline."""
         return export.asked_count(self.dir)
 
-    def work(self, text: str, images: list[tuple[str, bytes]]) -> None:
+    def work(self, text: str | None, images: list[tuple[str, bytes]]) -> None:
         finished = False
         try:
             message: str | None = text
-            while message:
+            first = True
+            while first or message:
+                first = False
                 if not self.turn(message, images):
                     break
                 with self.lock:
@@ -868,57 +894,69 @@ class Controller:
                 return str(exc)
         return None
 
-    def turn(self, text: str, images: list[tuple[str, bytes]]) -> bool:
+    def turn(self, text: str | None, images: list[tuple[str, bytes]]) -> bool:
         self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
-        asked, at, sent = text, len(self.agent.items), time.time()
+        resume = text is None
+        asked, at, sent = text or "", len(self.agent.items), time.time()
         tools_before = self.agent.meta["tool_calls"]
         entry = {"items": at, "commit": None, "text": asked[:4000], "time": sent}
         slot: int | None = None
         snap: dict[str, str | None] = {}
 
-        def record(commit: str | None) -> None:
-            with self.lock:
-                snap["commit"] = commit
-                records = self.messages()
-                if slot is None:
-                    self.save_messages(records + [{**entry, "commit": commit}])
-                    return
-                # The reply finished first. Only fill in its own placeholder, never a later message's.
-                if commit and slot < len(records) and records[slot] == entry:
-                    records[slot]["commit"] = commit
-                    self.save_messages(records)
-            if commit:
-                self.snaps.finish(commit, commit)
+        if resume:
+            records = self.messages()
+            snap["commit"] = records[-1].get("commit") if records else None
+            ready = self._last_snap if self._last_snap is not None else threading.Event()
+            if self._last_snap is None:
+                ready.set()
 
-        def finish_text() -> None:
-            # Whichever finishes last closes the checkpoint. No command ran, so later edits are never this turn's.
-            nonlocal slot
-            with self.lock:
-                if "commit" not in snap:
-                    # Session ordering and rewind need this message as soon as the reply goes idle.
+            def finish_text() -> None:
+                pass
+        else:
+            def record(commit: str | None) -> None:
+                with self.lock:
+                    snap["commit"] = commit
                     records = self.messages()
-                    slot = len(records)
-                    self.save_messages(records + [entry])
-                commit = snap.get("commit")
-            if commit:
-                self.snaps.finish(commit, commit)
+                    if slot is None:
+                        self.save_messages(records + [{**entry, "commit": commit}])
+                        return
+                    # The reply finished first. Only fill in its own placeholder, never a later message's.
+                    if commit and slot < len(records) and records[slot] == entry:
+                        records[slot]["commit"] = commit
+                        self.save_messages(records)
+                if commit:
+                    self.snaps.finish(commit, commit)
 
-        # Consecutive replies may finish before their checkpoints. Keep the records in message order without
-        # delaying the next model call; commands still wait for their own checkpoint.
-        ready = self.snaps.checkpoint_async(asked.splitlines()[0][:80], record, after=self._last_snap)
-        self._last_snap = ready
+            def finish_text() -> None:
+                # Whichever finishes last closes the checkpoint. No command ran, so later edits are never this turn's.
+                nonlocal slot
+                with self.lock:
+                    if "commit" not in snap:
+                        # Session ordering and rewind need this message as soon as the reply goes idle.
+                        records = self.messages()
+                        slot = len(records)
+                        self.save_messages(records + [entry])
+                    commit = snap.get("commit")
+                if commit:
+                    self.snaps.finish(commit, commit)
+
+            # Consecutive replies may finish before their checkpoints. Keep the records in message order without
+            # delaying the next model call; commands still wait for their own checkpoint.
+            ready = self.snaps.checkpoint_async(asked.splitlines()[0][:80], record, after=self._last_snap)
+            self._last_snap = ready
         self.agent.tools_gate = ready
         parts = []
-        for _, data in images:
-            export.store_image(self.dir, data)
-            parts.append(image_part(data))
-        if self.fresh:
-            trusted = self.agent.cfg.get("project_instructions", True) is not False
-            text = session.context_block(self.cwd, project=trusted, mcp_names=self.mcp_names) + text
-            self.fresh = False
-        elif self.mcp_refresh is not None:
-            text = self.mcp_refresh + "\n\n" + text
-        self.mcp_refresh = None
+        if not resume:
+            for _, data in images:
+                export.store_image(self.dir, data)
+                parts.append(image_part(data))
+            if self.fresh:
+                trusted = self.agent.cfg.get("project_instructions", True) is not False
+                text = session.context_block(self.cwd, project=trusted, mcp_names=self.mcp_names) + text
+                self.fresh = False
+            elif self.mcp_refresh is not None:
+                text = self.mcp_refresh + "\n\n" + text
+            self.mcp_refresh = None
         t0 = time.time()
         kept: dict[str, Any] | None = None
 
@@ -939,14 +977,17 @@ class Controller:
                 self.agent.save_meta()
 
         try:
-            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped)
+            if text is None:
+                status, summary = self.agent.resume(clear_cancel=False, on_cancel=stopped)
+            else:
+                status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped)
         except (Cancelled, KeyboardInterrupt):
             self._said = ""
             pending = self.agent.take_pending()
             with self.lock:
                 deferred, self.deferred = self.deferred, []
-            pending += [(text, [p for _, data in images if (p := image_part(data))]) for text, images in deferred]
-            dropped = [text for text, _ in pending]
+            pending += [(t, [p for _, data in imgs if (p := image_part(data))]) for t, imgs in deferred]
+            dropped = [t for t, _ in pending]
             returned_images = [{"name": "image", "data": p["image_url"].split(",", 1)[1], "url": p["image_url"]}
                                for _, parts in pending for p in parts]
             # Never block stop on an unfinished initial snapshot, and skip diffing when no tool ran in this turn.
@@ -963,7 +1004,8 @@ class Controller:
             ready.wait()
             # taken by another process just now: the message was not sent, and goes back to the input
             self.elsewhere = True
-            self.emit({"type": "turn_end", "status": "error", "not_sent": [asked], "give_back": [asked],
+            back = [asked] if asked else []
+            self.emit({"type": "turn_end", "status": "error", "not_sent": back, "give_back": back,
                        "summary": "The model is working on this session in another Freehand window or terminal; "
                                   "your message was not sent."})
             return False
