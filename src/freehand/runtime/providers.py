@@ -22,12 +22,15 @@ Standard library only, except the Anthropic provider, which imports the official
 from __future__ import annotations
 
 import base64
+import contextlib
 import copy
 import hashlib
+import inspect
 import json
 import math
 import os
 import re
+import socket
 import threading
 import time
 import urllib.error
@@ -39,12 +42,13 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 try:                                   # imported as freehand.runtime.providers
-    from . import auth as _auth, imagefiles, osutil as _osutil
+    from . import auth as _auth, imagefiles, osutil as _osutil, tcp as _tcp
     from .calltrace import mark_cache_points
 except ImportError:                    # run as a script (container mode)
     import auth as _auth  # noqa: E402
     import imagefiles  # noqa: E402
     import osutil as _osutil  # noqa: E402
+    import tcp as _tcp  # noqa: E402
     from calltrace import mark_cache_points  # noqa: E402
 
 COPILOT = "copilot"
@@ -674,6 +678,37 @@ class _TrackedNetStream:
         return getattr(self._inner, name)
 
 
+def _httpx_connect(orig: Any, tracker: _SocketTracker) -> Any:
+    function = getattr(orig, "__func__", orig)
+    namespace = getattr(function, "__globals__", {})
+    stream_type = namespace.get("SyncStream")
+    if stream_type is None or inspect.iscoroutinefunction(orig):
+        def tracked(*args: Any, **kwargs: Any) -> Any:
+            return _TrackedNetStream(orig(*args, **kwargs), tracker.track)
+        return tracked
+
+    map_exceptions = namespace.get("map_exceptions")
+    connect_error = namespace.get("ConnectError")
+    connect_timeout = namespace.get("ConnectTimeout")
+    socket_module = namespace.get("socket", socket)
+    check_cancel = getattr(tracker.agent, "_check_cancel", None)
+
+    def connect_tcp(host: str, port: int, timeout: float | None = None,
+                    local_address: str | None = None, socket_options: Any = None) -> Any:
+        source_address = None if local_address is None else (local_address, 0)
+        caught = {socket_module.timeout: connect_timeout, OSError: connect_error}
+        mapping = (map_exceptions(caught) if map_exceptions and connect_timeout and connect_error
+                   else contextlib.nullcontext())
+        with mapping:
+            sock = _tcp.connect_tcp((host, port), timeout, source_address, check_cancel=check_cancel)
+            for option in socket_options or ():
+                sock.setsockopt(*option)
+            sock.setsockopt(socket_module.IPPROTO_TCP, socket_module.TCP_NODELAY, 1)
+        return _TrackedNetStream(stream_type(sock), tracker.track)
+
+    return connect_tcp
+
+
 def _hook_httpx_sockets(client: Any, tracker: _SocketTracker) -> None:
     http_client = getattr(client, "_client", None)
     if http_client is None:
@@ -688,12 +723,7 @@ def _hook_httpx_sockets(client: Any, tracker: _SocketTracker) -> None:
         if backend is None or id(backend) in seen or not hasattr(backend, "connect_tcp"):
             continue
         seen.add(id(backend))
-        orig = backend.connect_tcp
-
-        def connect_tcp(*args: Any, _orig: Any = orig, **kwargs: Any) -> Any:
-            return _TrackedNetStream(_orig(*args, **kwargs), tracker.track)
-
-        backend.connect_tcp = connect_tcp
+        backend.connect_tcp = _httpx_connect(backend.connect_tcp, tracker)
 
 
 def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], read_stream: Any) -> dict[str, Any]:

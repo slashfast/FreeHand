@@ -10,6 +10,7 @@ import pytest
 
 import fake_ws
 import fakes
+from fake_providers import FakeAnthropic, text as anthropic_text
 from freehand.runtime import providers
 from fakes import (FakeAuth, FakeResponses, call, say, load_runtime, make_session, meta, send_json, send_sse,
                    signed_in_store, stream_events)
@@ -298,3 +299,139 @@ def test_an_https_request_reaches_the_network_on_every_python():
     with pytest.raises(urllib.error.URLError) as failed:
         opener.open(f"https://127.0.0.1:{port}/v1/responses", timeout=5)
     assert isinstance(failed.value.reason, ConnectionRefusedError)
+
+
+def _break_ipv6_route(monkeypatch, host, port):
+    import errno
+    import os
+    import socket
+    import time
+
+    target_host = host
+    real_socket, real_getaddrinfo = socket.socket, socket.getaddrinfo
+
+    class StalledIPv6:
+        def __init__(self):
+            self.read_fd, self.write_fd = os.pipe()
+            self.timeout = None
+
+        def settimeout(self, timeout):
+            self.timeout = timeout
+
+        def setblocking(self, blocking):
+            pass
+
+        def connect(self, address):
+            time.sleep(min(self.timeout, 1.5) if self.timeout is not None else 0.5)
+            raise TimeoutError("timed out")
+
+        def connect_ex(self, address):
+            return errno.EINPROGRESS
+
+        def fileno(self):
+            return self.read_fd
+
+        def close(self):
+            for fd in (self.read_fd, self.write_fd):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+        def getsockopt(self, *args):
+            return 0
+
+    def getaddrinfo(hostname, port_, *args, **kwargs):
+        if hostname == target_host:
+            return [(socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("2001:db8::1", port_, 0, 0)),
+                    (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", port_))]
+        return real_getaddrinfo(hostname, port_, *args, **kwargs)
+
+    def socket_factory(family=socket.AF_INET, *args, **kwargs):
+        if family == socket.AF_INET6:
+            return StalledIPv6()
+        return real_socket(family, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    monkeypatch.setattr(socket, "socket", socket_factory)
+
+
+def test_anthropic_transport_tries_ipv4_without_waiting_for_a_broken_ipv6_route(tmp_path, monkeypatch):
+    import importlib
+    import time
+    import urllib.parse
+
+    importlib.import_module("anthropic")
+    srv = FakeAnthropic([[anthropic_text("ok")]])
+    port = urllib.parse.urlsplit(srv.url).port
+    _break_ipv6_route(monkeypatch, "api.example.test", port)
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("FH_ANTHROPIC_KEY", "sk-ant-test")
+    try:
+        h = make_session(tmp_path, f"http://api.example.test:{port}", provider="anthropic",
+                         api_key_env="FH_ANTHROPIC_KEY", model="claude-opus-5-5", stream_idle_timeout_ms=1200,
+                         pricing_per_token=None)
+        started = time.monotonic()
+        assert load_runtime(h).Agent(h).run() == 0
+        elapsed = time.monotonic() - started
+    finally:
+        srv.close()
+
+    assert meta(h)["status"] == "done"
+    assert elapsed < 0.8
+
+
+def test_cli_reasoning_check_tries_ipv4_without_waiting_for_a_broken_ipv6_route(monkeypatch):
+    import time
+    import urllib.parse
+
+    from freehand import cli
+
+    srv = FakeResponses([[say("14:12")], [say("15:17")]])
+    port = urllib.parse.urlsplit(srv.url).port
+    _break_ipv6_route(monkeypatch, "reasoning.example.test", port)
+    try:
+        started = time.monotonic()
+        assert cli.reasoning_round_trip("key", "m", f"http://reasoning.example.test:{port}/v1") == (
+            True, "1 item(s) returned and accepted on the next request")
+        elapsed = time.monotonic() - started
+    finally:
+        srv.close()
+
+    assert elapsed < 1.1
+
+
+def test_mcp_http_tries_ipv4_without_waiting_for_a_broken_ipv6_route(monkeypatch):
+    import threading
+    import time
+    from http.server import ThreadingHTTPServer
+
+    from freehand import mcp
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            message = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            send_json(self, 200, {"jsonrpc": "2.0", "id": message["id"], "result": {}})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+    _break_ipv6_route(monkeypatch, "mcp.example.test", port)
+    transport = mcp.Http({"url": f"http://mcp.example.test:{port}/mcp", "_literal": True})
+    transport.timeout = 1.2
+    try:
+        started = time.monotonic()
+        transport.send({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+        elapsed = time.monotonic() - started
+        reply = transport.receive(0)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert reply == {"jsonrpc": "2.0", "id": 1, "result": {}}
+    assert elapsed < 0.8

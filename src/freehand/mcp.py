@@ -45,14 +45,7 @@ DAEMON_IDLE_S = 300.0
 _SAFE_EXT = re.compile(r"^[a-z0-9]{1,10}$")
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """urllib would re-send the configured headers to whatever address a redirect names; a redirect is an error."""
-
-    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
-        return None
-
-
-_OPENER = urllib.request.build_opener(_NoRedirect)
+_OPENER = auth.api_opener()
 
 
 class McpError(Exception):
